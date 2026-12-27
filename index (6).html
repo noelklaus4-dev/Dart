@@ -1,0 +1,207 @@
+<!doctype html><html lang="de"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Dartzähler</title>
+<style>
+:root{color-scheme:dark}*{box-sizing:border-box}
+body{margin:0 auto;max-width:720px;padding:16px;background:#0e1116;color:#eef1f5;font:16px system-ui,sans-serif}
+h1{margin:4px 0 16px;font-size:2rem}h1 span{color:#ff4d4d}h2{font-size:.95rem;color:#8b95a5;margin:18px 0 8px}
+button,select,input{font:inherit;padding:11px 14px;border:1px solid #2a3140;border-radius:12px;background:#171c25;color:#eef1f5}
+button{cursor:pointer;margin:3px}.on{background:#ff4d4d;border-color:#ff4d4d;color:#fff}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:8px}.grid button{margin:0;text-align:left;font-weight:700}
+.grid small{display:block;font-weight:400;opacity:.75}#names{width:100%;margin-bottom:8px}#start{width:100%;margin:14px 0;font-weight:700}
+canvas{width:100%;background:#000;border-radius:16px;margin-top:10px}
+.p{display:flex;justify-content:space-between;align-items:center;padding:12px 16px;margin:8px 0;border-radius:16px;background:#171c25;border:2px solid transparent}
+.p b{font-size:2.6rem}.p small{display:block;color:#8b95a5}.act{border-color:#2ecc8f}
+#msg{font-weight:700;color:#2ecc8f}#ki{color:#8b95a5;font-size:.85rem}[hidden]{display:none!important}
+</style>
+<h1>Dart<span>zähler</span></h1>
+<div id="setup"><input type="hidden" id="mode" value="501">
+<h2>Spiele</h2><div class="grid" id="games"></div><h2>Training</h2><div class="grid" id="drills"></div>
+<h2>Spieler (mit Komma trennen)</h2><input id="names" value="Noël, Gast">
+<label><input type="checkbox" id="dout" checked> Double Out (301/501/701)</label>
+<button id="start" class="on">Spiel starten</button></div>
+<div id="game" hidden><p id="msg" role="status"></p><div id="score"></div><div id="darts"></div>
+<button id="miss">Wurf ergänzen</button><button id="next">Nächster Spieler</button><button onclick="if(confirm('Spiel beenden?'))location.reload()">Menü</button>
+<div id="fix" hidden></div>
+<canvas id="view" width="480" height="360"></canvas>
+<div><button id="cal">Manuell kalibrieren</button><button id="ref">Scheibe ist leer</button><button id="photo">Foto speichern</button>
+<label>Spitze <select id="side"><option value="">automatisch</option><option value="l">links</option><option value="r">rechts</option><option value="o">oben</option><option value="u">unten</option></select></label></div></div>
+<p id="ki">KI wird geladen …</p>
+<script src="https://cdn.jsdelivr.net/npm/onnxruntime-web@1.20.1/dist/ort.all.min.js"></script>
+<script>
+const $=i=>document.getElementById(i),W=480,H=360,cv=$('view'),cx=cv.getContext('2d',{willReadFrequently:true}),video=document.createElement('video');
+const ORDER=[20,1,18,4,13,6,10,15,2,17,3,19,7,16,8,11,14,9,12,5];
+let players,mode,turns,sel=null,h=null,clicks=null,empty=null,last=null,prev=null,still=0,frame;
+
+/* Regeln: Der Spielstand wird immer neu aus allen Würfen berechnet, so sind Korrekturen einfach */
+const MODES={games:[['301','301','Schnell auf null'],['501','501','Der Klassiker'],['701','701','Lange Partie'],['cr','Cricket','15–20 und Bull'],['shan','Shanghai','7 Runden'],['count','Count Up','8 Runden sammeln']],
+ drills:[['atc','Around the Clock','1 bis 20'],['dbl','Doppel','D1 bis Bullseye'],['trp','Triple','T1 bis T20'],['bob','Bob’s 27','Doppel unter Druck'],['co','Checkout','10 Finishes'],['s20','Scoring T20','10 Runden auf die 20']]};
+for(const id in MODES)for(const[v,t,info]of MODES[id]){const b=document.createElement('button');b.innerHTML=t+'<small>'+info+'</small>';if(v==='501')b.className='on';
+ b.onclick=()=>{document.querySelectorAll('.grid button').forEach(x=>x.className='');b.className='on';$('mode').value=v};$(id).append(b)}
+const ROUNDS={shan:7,count:8,co:10,s20:10,bob:20},CO=[40,32,50,60,70,81,90,100,110,121],x01=()=>+mode>0;
+
+/* Der Spielstand wird immer neu aus allen Würfen berechnet, so sind Korrekturen einfach */
+function replay(){
+ const s=players.map(n=>({n,pts:x01()?+mode:mode==='bob'?27:0,m:{},t:1,r:0,sum:0,num:0,out:false}));let win=null;
+ turns.forEach((t,ti)=>{const p=s[t.p],before=p.pts,done=ti<turns.length-1||t.d.length===3,r=++p.r;let rest=CO[r-1],open=true,hits=0;
+  for(const d of t.d){if(win)break;const v=d.n*d.m;p.num++;p.sum+=v;
+   if(x01()){const q=p.pts-v,o=$('dout').checked;if(q<0||(o&&(q===1||(q===0&&d.m!==2)))){p.pts=before;break}p.pts=q;if(!q)win=p}
+   else if(mode==='cr'){if(d.n>=15){let h=d.m;const use=Math.min(h,3-(p.m[d.n]||0));p.m[d.n]=(p.m[d.n]||0)+use;h-=use;if(s.some(o=>o!==p&&(o.m[d.n]||0)<3))p.pts+=h*d.n}
+     if([15,16,17,18,19,20,25].every(n=>p.m[n]>=3)&&s.every(o=>p.pts>=o.pts))win=p}
+   else if(mode==='atc'||mode==='dbl'||mode==='trp'){const goal=p.t>20?25:p.t,need=mode==='dbl'?2:mode==='trp'?3:0;
+     if(d.n===goal&&(!need||d.m===need)){p.t++;p.pts++;if(p.t>(mode==='dbl'?21:20))win=p}}
+   else if(mode==='shan'){if(d.n===r){p.pts+=v;hits|=1<<d.m;if(hits===14)win=p}}
+   else if(mode==='bob'){if(!p.out&&d.n===r&&d.m===2){p.pts+=2*r;hits++}}
+   else if(mode==='co'){if(open){const q=rest-v;if(q===0&&d.m===2){p.pts++;open=false}else if(q<2)open=false;else rest=q}}
+   else if(mode==='s20'){if(d.n===20)p.pts+=v}
+   else p.pts+=v;
+  }
+  if(mode==='bob'&&done&&!hits&&!p.out){p.pts-=2*r;if(p.pts<=0)p.out=true}
+  p.rest=rest;p.done=done?r:r-1});
+ const max=ROUNDS[mode];
+ if(!win&&max&&s.every(p=>p.done>=max||p.out))win=s.reduce((a,b)=>b.pts>a.pts?b:a);
+ return{s,win};
+}
+const cur=()=>turns[turns.length-1];
+const label=d=>!d.n?'Daneben':d.n===25?(d.m===2?'Bullseye':'25'):['','','Doppel ','Triple '][d.m]+d.n;
+function info(p,i){const r=turns.filter(t=>t.p===i).length||1,avg='Ø '+(p.num?(p.sum/p.num*3).toFixed(1):'0');
+ if(mode==='cr')return[20,19,18,17,16,15,25].map(n=>n+' '+('●'.repeat(p.m[n]||0)||'–')).join('  ');
+ if(mode==='atc'||mode==='dbl'||mode==='trp')return'Ziel: '+(p.t>20?'Bull':(mode==='dbl'?'D':mode==='trp'?'T':'')+p.t)+' · '+p.num+' Darts';
+ if(mode==='shan')return'Runde '+Math.min(r,7)+' · Ziel '+Math.min(r,7);
+ if(mode==='bob')return p.out?'Ausgeschieden':'Ziel: D'+Math.min(r,20);
+ if(mode==='co')return'Finish: '+CO[Math.min(r,10)-1]+' · Runde '+Math.min(r,10)+'/10';
+ return(ROUNDS[mode]?'Runde '+Math.min(r,ROUNDS[mode])+'/'+ROUNDS[mode]+' · ':'')+avg}
+function render(){
+ const{s,win}=replay();$('score').innerHTML='';
+ s.forEach((p,i)=>{const e=document.createElement('div');e.className='p'+(i===cur().p?' act':'');
+  const a=document.createElement('div'),sm=document.createElement('small'),b=document.createElement('b');a.textContent=p.n;sm.textContent=info(p,i);a.append(sm);b.textContent=p.pts;e.append(a,b);$('score').append(e)});
+ $('darts').innerHTML='';
+ cur().d.forEach((d,i)=>btn($('darts'),label(d),()=>openFix(i),sel===i));
+ if(win)say(win.n+' gewinnt!');
+}
+function btn(box,text,fn,on){const b=document.createElement('button');b.textContent=text;b.onclick=fn;if(on)b.className='on';box.append(b)}
+function openFix(i,mult=1){
+ sel=i;const f=$('fix');f.hidden=false;f.innerHTML='';
+ ['Einfach','Doppel','Triple'].forEach((t,k)=>btn(f,t,()=>openFix(i,k+1),mult===k+1));f.append(document.createElement('br'));
+ const set=(n,m)=>{cur().d[i]={n,m};close();render()};
+ for(let n=1;n<=20;n++)btn(f,n,()=>set(n,mult));
+ btn(f,'25',()=>set(25,1));btn(f,'Bullseye',()=>set(25,2));btn(f,'Daneben',()=>set(0,0));
+ btn(f,'Löschen',()=>{cur().d.splice(i,1);close();render()});
+ render();
+}
+function close(){sel=null;$('fix').hidden=true}
+function add(d){if(cur().d.length<3&&!replay().win){cur().d.push(d);render();say(label(d))}}
+function nextTurn(){close();if(replay().win)return;known=[];turns.push({p:(cur().p+1)%players.length,d:[]});render();say(players[cur().p]+' ist dran')}
+const say=t=>$('msg').textContent=t;
+$('miss').onclick=()=>{if(cur().d.length<3){cur().d.push({n:0,m:0});openFix(cur().d.length-1)}};
+$('next').onclick=nextTurn;
+
+$('start').onclick=async()=>{
+ players=$('names').value.split(',').map(x=>x.trim()).filter(Boolean);if(!players.length)players=['Spieler'];
+ mode=$('mode').value;turns=[{p:0,d:[]}];$('setup').hidden=true;$('game').hidden=false;render();
+ try{video.srcObject=await navigator.mediaDevices.getUserMedia({video:{facingMode:'environment',width:{ideal:1280},height:{ideal:960}}});
+  video.muted=true;video.playsInline=true;await video.play();
+  cv.height=Math.round(W*video.videoHeight/video.videoWidth);say('Tippe auf „Scheibe kalibrieren“.');setInterval(tick,200)}
+ catch(e){say('Keine Kamera. Erlaube den Zugriff und öffne die Seite über https. Du kannst Würfe ergänzen.')}
+};
+
+/* Kalibrierung: 4 Punkte am Außenrand des Doppelrings -> Homographie */
+const ASK=['20','6','3','11'];
+$('cal').onclick=()=>{clicks=[];h=null;say('Tippe außen an den Doppelring, Mitte von Feld 20.')};
+cv.onclick=e=>{if(!clicks)return;const r=cv.getBoundingClientRect();
+ clicks.push([(e.clientX-r.left)*cv.width/r.width,(e.clientY-r.top)*cv.height/r.height]);
+ if(clicks.length<4)return say('Jetzt Mitte von Feld '+ASK[clicks.length]+'.');
+ h=solve(clicks,[[0,-170],[170,0],[0,170],[-170,0]]);clicks=null;say('Pfeile raus, dann „Scheibe ist leer“.')};
+function solve(a,b){const M=[];a.forEach(([x,y],i)=>{const[u,v]=b[i];M.push([x,y,1,0,0,0,-u*x,-u*y,u],[0,0,0,x,y,1,-v*x,-v*y,v])});
+ for(let c=0;c<8;c++){let p=c;for(let r=c+1;r<8;r++)if(Math.abs(M[r][c])>Math.abs(M[p][c]))p=r;[M[c],M[p]]=[M[p],M[c]];
+  for(let r=0;r<8;r++)if(r!==c){const f=M[r][c]/M[c][c];for(let k=c;k<9;k++)M[r][k]-=f*M[c][k]}}
+ return M.map((r,i)=>r[8]/r[i])}
+const toBoard=(x,y)=>{const w=h[6]*x+h[7]*y+1;return[(h[0]*x+h[1]*y+h[2])/w,(h[3]*x+h[4]*y+h[5])/w]};
+function field([x,y]){const r=Math.hypot(x,y);
+ if(r<=6.35)return{n:25,m:2};if(r<=15.9)return{n:25,m:1};if(r>170)return{n:0,m:0};
+ const a=(Math.atan2(x,-y)*180/Math.PI+360)%360,n=ORDER[Math.floor((a+9)/18)%20];
+ return{n,m:r>=162?2:r>=99&&r<=107?3:1}}
+
+/* Erkennung per Bildvergleich */
+function gray(){const d=cx.getImageData(0,0,cv.width,cv.height).data,g=new Uint8Array(d.length/4);for(let i=0;i<g.length;i++)g[i]=(d[i*4]*3+d[i*4+1]*6+d[i*4+2])/10;return g}
+function diff(a,b){const m=new Uint8Array(a.length);let c=0;for(let i=0;i<a.length;i++)if(Math.abs(a[i]-b[i])>30){m[i]=1;c++}return{m,c}}
+function blob(m){const w=cv.width;let best=[];for(let i=0;i<m.length;i++)if(m[i]){const q=[i];m[i]=0;
+  for(let k=0;k<q.length;k++){const p=q[k];for(const n of[p-1,p+1,p-w,p+w,p-w-1,p-w+1,p+w-1,p+w+1])if(m[n]){m[n]=0;q.push(n)}}
+  if(q.length>best.length)best=q}
+ return best.map(p=>[p%w,p/w|0])}
+function tip(pts){const n=pts.length;let mx=0,my=0,a=0,b=0,c=0;for(const[x,y]of pts){mx+=x/n;my+=y/n}
+ for(const[x,y]of pts){a+=(x-mx)**2;b+=(x-mx)*(y-my);c+=(y-my)**2}
+ const side=$('side').value;
+ if(side){const i=side==='l'||side==='r'?0:1,sign=side==='l'||side==='o'?1:-1;
+  const e=[...pts].sort((p,q)=>(p[i]-q[i])*sign).slice(0,Math.max(3,n*.03|0));
+  return[0,1].map(j=>e.reduce((v,p)=>v+p[j],0)/e.length)}
+ const t=Math.atan2(2*b,a-c)/2,ux=Math.cos(t),uy=Math.sin(t);
+ const q=pts.map(([x,y])=>({x,y,l:(x-mx)*ux+(y-my)*uy,s:(y-my)*ux-(x-mx)*uy})).sort((e,f)=>e.l-f.l),k=Math.max(3,n/5|0);
+ const width=e=>Math.max(...e.map(p=>p.s))-Math.min(...e.map(p=>p.s));
+ const p=width(q.slice(0,k))<width(q.slice(-k))?q[0]:q[n-1];return[p.x,p.y]}
+/* KI: Klasse 0 = dart, 1 = point */
+let model=null,known=[],busy=false;
+const S=800,kc=document.createElement('canvas');kc.width=kc.height=S;
+(async()=>{try{ort.env.wasm.wasmPaths='https://cdn.jsdelivr.net/npm/onnxruntime-web@1.20.1/dist/';
+ try{model=await ort.InferenceSession.create('best.onnx',{executionProviders:['webgpu']})}
+ catch(e){model=await ort.InferenceSession.create('best.onnx',{executionProviders:['wasm']})}
+ $('ki').textContent='KI bereit'}catch(e){$('ki').textContent='KI nicht geladen (Bildvergleich aktiv): '+e.message}})();
+function iou(a,b){const w=Math.max(0,Math.min(a.x+a.w/2,b.x+b.w/2)-Math.max(a.x-a.w/2,b.x-b.w/2)),h=Math.max(0,Math.min(a.y+a.h/2,b.y+b.h/2)-Math.max(a.y-a.h/2,b.y-b.h/2));return w*h/(a.w*a.h+b.w*b.h-w*h)}
+/* Klassen: 0-3 = calib_1..4, 4 = dart (= Spitze). Ausschnitt: Quadrat aus der Bildmitte */
+const crop=(w,h)=>{const q=Math.min(w,h);return[(w-q)/2,(h-q)/2,q]};
+/* Brett-Koordinaten zurück ins Bild (Umkehrung der Homographie) */
+function toImg(u,v){const[a,b,c,d,e,f,g,k]=h,w=(d*k-e*g)*u+(b*g-a*k)*v+(a*e-b*d);
+ return[((e-f*k)*u+(c*k-b)*v+(b*f-c*e))/w,((f*g-d)*u+(a-c*g)*v+(c*d-a*f))/w]}
+const ring=mm=>Array.from({length:48},(_,i)=>toImg(mm*Math.cos(i*Math.PI/24),mm*Math.sin(i*Math.PI/24)));
+function region(){if(!h)return crop(cv.width,cv.height);
+ const p=ring(230),X=p.map(a=>a[0]),Y=p.map(a=>a[1]),l=Math.min(...X),R=Math.max(...X),t=Math.min(...Y),B=Math.max(...Y),q=Math.max(R-l,B-t);
+ return[(l+R-q)/2,(t+B-q)/2,q]}
+async function detect(){
+ const g=kc.getContext('2d',{willReadFrequently:true}),[ox,oy,side]=region(),f=video.videoWidth/cv.width;
+ g.fillStyle='#000';g.fillRect(0,0,S,S);
+ g.drawImage(video,ox*f,oy*f,side*f,side*f,0,0,S,S);
+ const px=g.getImageData(0,0,S,S).data,inp=new Float32Array(3*S*S);
+ for(let i=0;i<S*S;i++)for(let c=0;c<3;c++)inp[c*S*S+i]=px[i*4+c]/255;
+ const out=Object.values(await model.run({[model.inputNames[0]]:new ort.Tensor('float32',inp,[1,3,S,S])}))[0],d=out.data,n=out.dims[2];
+ if(out.dims[1]!==9)throw Error('falsche Modelldatei');
+ const k=side/S;
+ return[0,1,2,3,4].map(c=>{const all=[];
+  for(let i=0;i<n;i++){const p=d[(4+c)*n+i];if(p>.25)all.push({p,x:d[i]*k+ox,y:d[n+i]*k+oy,w:d[2*n+i]*k,h:d[3*n+i]*k})}
+  return all.sort((a,b)=>b.p-a.p).filter((a,i)=>!all.slice(0,i).some(b=>Math.hypot(a.x-b.x,a.y-b.y)<4))})}
+const CAL=[-9,171,261,81].map(w=>[170*Math.sin(w*Math.PI/180),-170*Math.cos(w*Math.PI/180)]);
+async function kiCheck(){
+ busy=true;
+ try{const res=await detect();if(h)res[4]=res[4].filter(t=>Math.hypot(...toBoard(t.x,t.y))<=178);seen=res;seenAt=Date.now();
+  if(!h){const found=res.slice(0,4).map(l=>l[0]);
+   if(found.every(Boolean)){h=solve(found.map(p=>[p.x,p.y]),CAL);empty=last=frame;known=[];say('Automatisch kalibriert. '+players[cur().p]+', wirf!')}
+   $('ki').textContent='KI: '+found.filter(Boolean).length+' von 4 Kalibrierpunkten'}
+  else{const free=[...known];
+   $('ki').textContent='KI: '+res[4].length+' Spitzen erkannt';
+   for(const t of res[4].slice(0,3)){const b=toBoard(t.x,t.y);const k=free.findIndex(p=>Math.hypot(p[0]-b[0],p[1]-b[1])<12);
+    if(k>=0){free.splice(k,1);continue}
+    if(cur().d.length<3){known.push(b);add(field(b))}}}
+ }catch(e){$('ki').textContent='KI-Fehler: '+e.message;model=null}
+ busy=false}
+let seen=[],seenAt=0;
+function tick(){
+ if(busy)return;
+ cx.drawImage(video,0,0,cv.width,cv.height);frame=gray();
+ if(prev){still=diff(frame,prev).c<60?still+1:0}prev=frame;
+ if(still===3&&!h&&!clicks&&model){kiCheck()}
+ else if(still>=3&&h&&empty&&model){
+  if(diff(frame,empty).c<120){if(cur().d.length)nextTurn()}
+  else if(diff(frame,last).c>80){last=frame;kiCheck()}
+  else if(cur().d.length<3&&diff(frame,empty).c>=120&&Date.now()-seenAt>2000){kiCheck()}
+ }
+ else if(still===3&&h&&empty){
+  const d=diff(frame,last),gone=diff(frame,empty).c<120;
+  if(gone&&cur().d.length){nextTurn();last=frame}
+  else if(d.c>80&&d.c<frame.length*.08){const pts=blob(d.m);
+   if(pts.length>50){const b=toBoard(...tip(pts));if(Math.hypot(...b)<200){add(field(b));last=frame}}}
+ }
+ if(h){cx.strokeStyle='#2ecc8f';cx.beginPath();ring(170).forEach(([x,y],i)=>i?cx.lineTo(x,y):cx.moveTo(x,y));cx.closePath();cx.stroke()}
+ if(Date.now()-seenAt<2500)seen.forEach((l,c)=>{cx.strokeStyle=c===4?'#f0f':'#0ff';cx.lineWidth=2;l.forEach(a=>cx.strokeRect(a.x-a.w/2,a.y-a.h/2,a.w,a.h))});
+ if(clicks){cx.fillStyle='#ff0';clicks.forEach(([x,y])=>cx.fillRect(x-3,y-3,6,6))}
+}
+$('ref').onclick=()=>{if(!h||!frame)return say('Erst kalibrieren.');empty=last=frame;known=[];say(players[cur().p]+', wirf!')};
+$('photo').onclick=()=>{const c=document.createElement('canvas');c.width=video.videoWidth;c.height=video.videoHeight;if(!c.width)return;
+ c.getContext('2d').drawImage(video,0,0);const a=document.createElement('a');a.href=c.toDataURL('image/jpeg',.92);a.download='dart-'+Date.now()+'.jpg';a.click()};
+</script></html>
